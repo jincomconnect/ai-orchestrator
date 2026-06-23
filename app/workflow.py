@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, Optional
 
 from pydantic import ValidationError
 
@@ -12,10 +13,109 @@ from .agents import (
     build_user_message,
     make_assistant_agent,
 )
-from .schemas import Artifact, StageName, StageOutput, WorkflowRequest, WorkflowResult
+from .schemas import Artifact, StageHandoffTrace, StageName, StageOutput, WorkflowRequest, WorkflowResult
 
 # Pipeline order: plan → implement → validate → gate
 STAGES: List[StageName] = ["architect", "worker", "tester", "reviewer"]
+
+_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+}
+
+_TEXT_EXTENSIONS = {
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".yml", ".yaml", ".toml",
+    ".ini", ".cfg", ".env", ".css", ".scss", ".html", ".sql", ".sh", ".txt", ".xml",
+    ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs",
+}
+
+
+def _read_preview(path: Path, max_chars: int = 1200) -> str:
+    try:
+        data = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return ""
+    if "\x00" in data:
+        return ""
+    return data[:max_chars].strip()
+
+
+def _skim_repo(repo_path: str, max_files: int = 160, max_preview_files: int = 20) -> str:
+    root = Path(repo_path).expanduser().resolve()
+    if not root.exists() or not root.is_dir():
+        return f"[repo-scan] Skipped '{repo_path}' (not a directory)."
+
+    files: List[Path] = []
+    for current, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        for name in filenames:
+            if len(files) >= max_files:
+                break
+            candidate = Path(current) / name
+            if candidate.suffix.lower() not in _TEXT_EXTENSIONS:
+                continue
+            files.append(candidate)
+        if len(files) >= max_files:
+            break
+
+    rel_paths = [str(p.relative_to(root)) for p in files]
+    preview_chunks: List[str] = []
+    for path in files[:max_preview_files]:
+        preview = _read_preview(path)
+        if not preview:
+            continue
+        rel = str(path.relative_to(root))
+        preview_chunks.append(f"FILE: {rel}\n{preview}")
+
+    section = [
+        f"[repo-scan] Repository: {root}",
+        f"[repo-scan] Files sampled ({len(rel_paths)}):",
+    ]
+    section.extend(f"- {rel}" for rel in rel_paths)
+    if preview_chunks:
+        section.append("[repo-scan] File previews:")
+        section.extend(preview_chunks)
+    return "\n".join(section)
+
+
+def _build_repo_context(repo_paths: List[str]) -> str:
+    if not repo_paths:
+        return ""
+    chunks: List[str] = []
+    for raw in repo_paths:
+        clean = (raw or "").strip()
+        if not clean:
+            continue
+        chunks.append(_skim_repo(clean))
+    return "\n\n".join(chunks)[:50000]
+
+
+def _apply_stage_feedback(
+    *,
+    stage: StageName,
+    user_message: str,
+    stage_feedback: Optional[Dict[str, List[str]]],
+) -> str:
+    if not stage_feedback:
+        return user_message
+    entries = [item.strip() for item in stage_feedback.get(stage, []) if item and item.strip()]
+    if not entries:
+        return user_message
+    feedback_block = "\n".join(f"- {item}" for item in entries)
+    return (
+        user_message
+        + "\n\nHuman reviewer feedback for this stage (address before finalizing):\n"
+        + feedback_block
+    )
 
 
 def _fallback_response(stage: StageName) -> str:
@@ -226,22 +326,69 @@ async def _run_stage_with_agent(
     return reply if isinstance(reply, str) else json.dumps(reply)
 
 
-async def run_workflow(request: WorkflowRequest) -> WorkflowResult:
+async def run_workflow(
+    request: WorkflowRequest,
+    *,
+    stop_after_stage: Optional[int] = None,
+    stage_feedback: Optional[Dict[str, List[str]]] = None,
+) -> WorkflowResult:
+    repo_context = _build_repo_context(request.repo_paths)
+    combined_context = request.product_context
+    if repo_context:
+        combined_context = (
+            (combined_context + "\n\n" if combined_context else "")
+            + "Auto repository skim context:\n"
+            + repo_context
+        )
+
+    stage_limit = stop_after_stage if stop_after_stage is not None else len(STAGES)
+    stage_limit = max(1, min(stage_limit, len(STAGES)))
+    run_stages = STAGES[:stage_limit]
+
     # Sandbox runs without any API key — skip agent setup entirely.
     if request.sandbox:
         outputs: List[StageOutput] = []
-        for stage in STAGES:
-            outputs.append(_sandbox_stage_response(
+        traces: List[StageHandoffTrace] = []
+        for stage in run_stages:
+            prior_json = json.dumps([item.model_dump() for item in outputs], ensure_ascii=True)
+            user_message = build_user_message(
+                stage=stage,
+                task_id=request.task_id,
+                user_prompt=request.prompt,
+                product_context=combined_context,
+                prior_json=prior_json,
+            )
+            user_message = _apply_stage_feedback(
+                stage=stage,
+                user_message=user_message,
+                stage_feedback=stage_feedback,
+            )
+
+            stage_output = _sandbox_stage_response(
                 stage,
                 prompt=request.prompt,
-                product_context=request.product_context,
+                product_context=combined_context,
                 prior_stages=outputs,
-            ))
+            )
+            raw = json.dumps(stage_output.model_dump(exclude={"stage"}), ensure_ascii=True)
+            outputs.append(stage_output)
+            passed_to_next = json.dumps([item.model_dump() for item in outputs], ensure_ascii=True)
+            traces.append(
+                StageHandoffTrace(
+                    stage=stage,
+                    prompt_sent_to_agent=user_message,
+                    prior_stage_payload_for_this_agent=prior_json,
+                    stage_response_raw=raw,
+                    stage_response_parsed=stage_output,
+                    payload_passed_to_next_agent=passed_to_next,
+                )
+            )
         summary = "[SANDBOX / DRY-RUN] " + _summarize(outputs) + " No Claude agents were invoked; this is a plan of what would happen."
         return WorkflowResult(
             task_id=request.task_id,
             created_at=WorkflowResult.now_iso(),
             stages=outputs,
+            handoff_trace=traces,
             summary=summary,
             sandbox=True,
         )
@@ -258,15 +405,21 @@ async def run_workflow(request: WorkflowRequest) -> WorkflowResult:
             use_agents = False
 
     outputs: List[StageOutput] = []
+    traces: List[StageHandoffTrace] = []
 
-    for stage in STAGES:
+    for stage in run_stages:
         prior_json = json.dumps([item.model_dump() for item in outputs], ensure_ascii=True)
         user_message = build_user_message(
             stage=stage,
             task_id=request.task_id,
             user_prompt=request.prompt,
-            product_context=request.product_context,
+            product_context=combined_context,
             prior_json=prior_json,
+        )
+        user_message = _apply_stage_feedback(
+            stage=stage,
+            user_message=user_message,
+            stage_feedback=stage_feedback,
         )
 
         if use_agents:
@@ -289,12 +442,24 @@ async def run_workflow(request: WorkflowRequest) -> WorkflowResult:
             stage_output = _parse_stage_output(stage, raw)
 
         outputs.append(stage_output)
+        passed_to_next = json.dumps([item.model_dump() for item in outputs], ensure_ascii=True)
+        traces.append(
+            StageHandoffTrace(
+                stage=stage,
+                prompt_sent_to_agent=user_message,
+                prior_stage_payload_for_this_agent=prior_json,
+                stage_response_raw=raw,
+                stage_response_parsed=stage_output,
+                payload_passed_to_next_agent=passed_to_next,
+            )
+        )
 
     summary = _summarize(outputs)
     return WorkflowResult(
         task_id=request.task_id,
         created_at=WorkflowResult.now_iso(),
         stages=outputs,
+        handoff_trace=traces,
         summary=summary,
         sandbox=False,
     )
